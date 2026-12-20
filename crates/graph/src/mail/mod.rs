@@ -1,7 +1,7 @@
 //! Microsoft mail over Graph (docs/adr/0016, owner decision 2026-11-19): the folder list
 //! (`folders.rs`), the headers-first sync with a delta link per folder (`sync.rs`,
 //! `message.rs`), changes to a message (`apply.rs`), and bodies and attachments
-//! as MIME (`body.rs`), and sending (`MailSubmission`, `send.rs`; a message
+//! as MIME (`body.rs`), server search with KQL (`search.rs`), and sending (`MailSubmission`, `send.rs`; a message
 //! over Graph's request limit through a hidden draft, `outgoing.rs`). Every request
 //! goes through the mailbox's [`MailboxLimit`], the same one as the calendar's, and carries
 //! `Prefer: IdType="ImmutableId"`, so a message keeps its id when it moves.
@@ -17,14 +17,17 @@ mod folders;
 mod keys;
 mod message;
 mod outgoing;
+mod search;
 mod sync;
 
 use std::sync::{Arc, Mutex};
 
 use hyperbox_core::contract::model::Flags;
+use hyperbox_core::contract::query::Query;
 use hyperbox_core::contract::source::{
     Action, Applied, Change, Changes, DeltaKind, DraftMirror, MailCapabilities, MailSource,
-    Priority, Progress, PushKind, RemoteFolder, SyncCursor, TokenSource,
+    Priority, Progress, PushKind, RemoteFolder, SearchPage, StoredMessages, SyncCursor,
+    TokenSource,
 };
 use hyperbox_core::contract::{self, BoxFuture};
 use hyperbox_net::Lane;
@@ -117,10 +120,24 @@ impl MailSource for GraphMail {
             delta: DeltaKind::History,
             // Graph's change notifications need a public HTTPS endpoint: new mail comes by poll.
             push: PushKind::None,
-            server_search: false,
+            server_search: true,
             draft_mirror: true,
             body_on_demand: true,
         })))
+    }
+
+    fn search<'a>(
+        &'a self,
+        query: &'a Query,
+        limit: usize,
+        _account_cursor: Option<&'a SyncCursor>,
+        stored: &'a dyn StoredMessages,
+    ) -> BoxFuture<'a, contract::Result<SearchPage>> {
+        Box::pin(async move {
+            self.search_messages(query, limit, stored)
+                .await
+                .map_err(|e| self.contract(e))
+        })
     }
 
     fn folders(&self) -> BoxFuture<'_, contract::Result<Vec<RemoteFolder>>> {

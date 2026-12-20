@@ -27,6 +27,12 @@
 //! - `GET /me/messages`: the messages of every folder, newest first, with
 //!   `$filter=receivedDateTime lt {time}`, in pages of `$top` (10 when it is missing) with
 //!   `$skip` in the next link.
+//! - `$search` on `GET /me/messages` and `/me/mailFolders/{id}/messages`: the KQL that
+//!   `GraphMail` writes, atoms joined by ` AND ` (each may start with `NOT `): a phrase
+//!   (`\"…\"`, in the subject or the preview), `from:`, `subject:`, `isread:false`,
+//!   `isflagged:true`, `hasattachments:true`; anything else is a 400. Newest first, in pages of
+//!   `$top` with `$skip` in the next link. With `$orderby` or `$filter` it is a 400
+//!   `SearchWithOrderBy`, as Graph answers it.
 //! - A delta page gives `internetMessageHeaders` only when `$select` names it, as Graph does.
 //!   [`MailState::refused_fields`] makes a delta request whose `$select` names one of them a 400.
 //! - Without `Prefer: IdType="ImmutableId"` message ids come back in another (mutable) form.
@@ -519,6 +525,12 @@ fn answer(
                 None => error(404, "ErrorItemNotFound"),
             }
         }
+        ["v1.0", "me", "mailFolders", folder, "messages"] if query.contains_key("$search") => {
+            match resolve(state, folder) {
+                Some(folder) => search(state, Some(&folder), &query),
+                None => error(404, "ErrorItemNotFound"),
+            }
+        }
         ["v1.0", "me", "mailFolders", folder, "messages"] => {
             messages_with_id(state, folder, &query)
         }
@@ -533,6 +545,7 @@ fn answer(
             Some(folder) => delta(state, folder, &query, prefer),
             None => error(400, "BadRequest"),
         },
+        ["v1.0", "me", "messages"] if query.contains_key("$search") => search(state, None, &query),
         ["v1.0", "me", "messages"] => all_messages(state, &query),
         ["v1.0", "me", "messages", _] if state.failed_message_reads > 0 => {
             state.failed_message_reads -= 1;
@@ -793,6 +806,101 @@ fn all_messages(state: &MailState, query: &HashMap<String, String>) -> Reply {
     let mut body = json!({ "value": value });
     if skip + top < all.len() {
         let mut next = reqwest::Url::parse(&format!("{ROOT}/me/messages")).unwrap();
+        for (key, value) in query.iter().filter(|(k, _)| *k != "$skip") {
+            next.query_pairs_mut().append_pair(key, value);
+        }
+        next.query_pairs_mut()
+            .append_pair("$skip", &(skip + top).to_string());
+        body["@odata.nextLink"] = json!(next.to_string());
+    }
+    ok(body)
+}
+
+/// A page of a `$search` (see the module doc), in `folder` or in every folder.
+fn search(state: &MailState, folder: Option<&str>, query: &HashMap<String, String>) -> Reply {
+    if query.contains_key("$orderby") || query.contains_key("$filter") {
+        return error(400, "SearchWithOrderBy");
+    }
+    let Some(kql) = query
+        .get("$search")
+        .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
+    else {
+        return error(400, "BadRequest");
+    };
+    let mut atoms = Vec::new();
+    for part in kql.split(" AND ") {
+        let (negated, atom) = match part.strip_prefix("NOT ") {
+            Some(atom) => (true, atom),
+            None => (false, part),
+        };
+        let phrase = |s: &str| {
+            s.strip_prefix("\\\"")?
+                .strip_suffix("\\\"")
+                .map(str::to_lowercase)
+        };
+        let (field, value) = match atom.split_once(':') {
+            Some((field, rest)) if !atom.starts_with('\\') => (field, rest),
+            _ => ("", atom),
+        };
+        let test: Box<dyn Fn(&Value) -> bool> = match (field, value) {
+            ("isread", "false") => Box::new(|m| m["isRead"] == json!(false)),
+            ("isflagged", "true") => Box::new(|m| m["flag"]["flagStatus"] == json!("flagged")),
+            ("hasattachments", "true") => Box::new(|m| m["hasAttachments"] == json!(true)),
+            (field, value) => {
+                let Some(text) = phrase(value) else {
+                    return error(400, "BadRequest");
+                };
+                let fields: &[&str] = match field {
+                    "" => &["subject", "bodyPreview"],
+                    "subject" => &["subject"],
+                    "from" => &["from"],
+                    _ => return error(400, "BadRequest"),
+                };
+                let fields = fields.to_vec();
+                Box::new(move |m| {
+                    fields
+                        .iter()
+                        .any(|f| m[*f].to_string().to_lowercase().contains(&text))
+                })
+            }
+        };
+        atoms.push((negated, test));
+    }
+    let number = |key: &str, default: usize| {
+        query
+            .get(key)
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(default)
+    };
+    let (top, skip) = (number("$top", 10).max(1), number("$skip", 0));
+    let received = |m: &FakeMessage| m.json["receivedDateTime"].as_str().unwrap_or("").to_owned();
+    let mut all: Vec<&FakeMessage> = state
+        .messages
+        .values()
+        .filter(|m| !m.deleted && folder.is_none_or(|f| m.folder == f))
+        .filter(|m| {
+            atoms
+                .iter()
+                .all(|(negated, test)| test(&m.json) != *negated)
+        })
+        .collect();
+    all.sort_by_key(|m| std::cmp::Reverse(received(m)));
+    let value: Vec<Value> = all
+        .iter()
+        .skip(skip)
+        .take(top)
+        .map(|m| {
+            let mut item = m.json.clone();
+            item["parentFolderId"] = json!(m.folder);
+            item
+        })
+        .collect();
+    let mut body = json!({ "value": value });
+    if skip + top < all.len() {
+        let path = folder.map_or("me/messages".to_owned(), |f| {
+            format!("me/mailFolders/{f}/messages")
+        });
+        let mut next = reqwest::Url::parse(&format!("{ROOT}/{path}")).unwrap();
         for (key, value) in query.iter().filter(|(k, _)| *k != "$skip") {
             next.query_pairs_mut().append_pair(key, value);
         }

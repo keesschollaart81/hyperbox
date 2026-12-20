@@ -142,6 +142,19 @@ impl GraphMail {
             .unwrap_or_else(|| folder.to_owned()))
     }
 
+    /// The id of the well-known folder `name` (`ROLES`), from the cached list when it was read.
+    pub(super) async fn known_folder_id(&self, name: &str) -> Result<Option<String>> {
+        let role = ROLES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+        if let Some(id) = self.well_known.lock().unwrap().as_ref().and_then(|k| {
+            k.roles
+                .iter()
+                .find_map(|(id, r)| (Some(*r) == role).then(|| id.clone()))
+        }) {
+            return Ok(Some(id));
+        }
+        self.well_known_id(name, Lane::Now).await
+    }
+
     async fn well_known(&self) -> Result<WellKnown> {
         if let Some(known) = self.well_known.lock().unwrap().clone() {
             return Ok(known);
