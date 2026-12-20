@@ -1,8 +1,9 @@
 //! Microsoft mail over Graph (docs/adr/0016, owner decision 2026-11-19): the folder list
 //! (`folders.rs`), the headers-first sync with a delta link per folder (`sync.rs`,
 //! `message.rs`), changes to a message (`apply.rs`), and bodies and attachments
-//! as MIME (`body.rs`), server search with KQL (`search.rs`), and sending (`MailSubmission`, `send.rs`; a message
-//! over Graph's request limit through a hidden draft, `outgoing.rs`). Every request
+//! as MIME (`body.rs`), server search (`search.rs`), and sending (`MailSubmission`,
+//! `send.rs`; a message over Graph's request limit through a hidden draft,
+//! `outgoing.rs`). Every request
 //! goes through the mailbox's [`MailboxLimit`], the same one as the calendar's, and carries
 //! `Prefer: IdType="ImmutableId"`, so a message keeps its id when it moves.
 //!

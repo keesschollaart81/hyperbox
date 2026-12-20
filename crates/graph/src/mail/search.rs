@@ -1,14 +1,17 @@
 //! Server search (`MailSource::search`): `GET /me/messages?$search="…"` with a KQL query, or
 //! `/me/mailFolders/{id}/messages` for a search in one folder. Checked on a Microsoft 365
-//! mailbox (2026-12-20):
+//! account (2026-12-20):
 //!
-//! - Answers come newest first; `$orderby` with `$search` is refused (`SearchWithOrderBy`), and
-//!   so is `$filter`. Pages follow `@odata.nextLink` (a `$skiptoken`).
+//! - Answers come newest first (Microsoft: by sent time); `$orderby` with `$search` is refused
+//!   (`SearchWithOrderBy`), and so is `$filter`. Pages follow `@odata.nextLink` (a
+//!   `$skiptoken`); Microsoft gives at most 1,000 matches.
 //! - `from:`, `to:`, `cc:`, `subject:`, `hasattachments:`, `isread:`, `isflagged:`,
 //!   `importance:`, `received>=` and `received<` work, with `AND`, `OR`, `NOT` and parentheses.
 //!   A phrase is quoted with `\"…\"` inside the quoted `$search` value.
 //! - `/me/messages` holds every folder, Deleted Items and Junk Email too: a negated folder is
 //!   filtered here on `parentFolderId`.
+//! - Each match comes with its headers, so one request gives the page. Only the matches the
+//!   store does not hold become summaries.
 //!
 //! See https://learn.microsoft.com/graph/search-query-parameter.
 
@@ -16,12 +19,11 @@ use std::collections::HashSet;
 
 use hyperbox_core::contract::model::FolderRole;
 use hyperbox_core::contract::query::{FolderRef, Query, State, Term};
-use hyperbox_core::contract::source::{SearchPage, StoredMessages};
+use hyperbox_core::contract::source::{RemoteFolder, SearchPage, StoredMessages};
 use hyperbox_core::contract::{self, Error};
 use hyperbox_net::Lane;
 use reqwest::Url;
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::GraphMail;
 use super::message::{self, Message};
@@ -32,39 +34,25 @@ use crate::error::{self, Asked, Result};
 const MAX_MATCHES: usize = 200;
 /// Messages per page. Headers only, about 2 KB each.
 const PAGE_SIZE: usize = 100;
-/// Pages of one search before Graph is called broken (a link loop).
-const MAX_PAGES: usize = 20;
+/// Microsoft's 1,000 matches in pages of [`PAGE_SIZE`]. When Hyperbox leaves out a whole page
+/// (Deleted Items, Junk Email), the search stops here with `more`.
+const MAX_PAGES: usize = 10;
 
-/// Where a search looks, and what it leaves out.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Plan {
+#[derive(Default)]
+struct Plan {
     /// The KQL expression, without the outer quotes.
-    pub kql: String,
+    kql: String,
     /// The one folder to search in. `None`: every folder.
-    pub folder: Option<Scope>,
+    folder: Option<Scope>,
     /// Folders whose mail is not a match.
-    pub excluded: Vec<Scope>,
+    excluded: Vec<Scope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Scope {
-    /// A well-known folder name (`inbox`, `sentitems`, …).
-    WellKnown(&'static str),
+enum Scope {
+    Role(FolderRole),
     /// A folder the person named, found by display name.
     Named(String),
-}
-
-/// The well-known folder name of a role; `None` for a role that is not one folder.
-fn well_known(role: FolderRole) -> Option<&'static str> {
-    Some(match role {
-        FolderRole::Inbox => "inbox",
-        FolderRole::Sent => "sentitems",
-        FolderRole::Drafts => "drafts",
-        FolderRole::Trash => "deleteditems",
-        FolderRole::Spam => "junkemail",
-        FolderRole::Archive => "archive",
-        FolderRole::All | FolderRole::Starred | FolderRole::Important => return None,
-    })
 }
 
 /// A KQL phrase. No escape is documented for a quote or a backslash inside a phrase: refuse
@@ -90,8 +78,9 @@ fn day(seconds: i64) -> contract::Result<String> {
     Ok(time.strftime("%Y-%m-%d").to_string())
 }
 
-/// Turns the parsed query into a KQL expression and a folder scope.
-pub(crate) fn plan(query: &Query) -> contract::Result<Plan> {
+/// `$search` needs an expression: a query of folders only (`in:sent`, `-in:trash`) is refused,
+/// not answered with no matches, because the engine keeps an answer as the server's.
+fn plan(query: &Query) -> contract::Result<Plan> {
     let mut plan = Plan::default();
     let mut parts = Vec::with_capacity(query.clauses.len());
     for clause in &query.clauses {
@@ -116,7 +105,7 @@ pub(crate) fn plan(query: &Query) -> contract::Result<Plan> {
             Term::In(FolderRef::Role(FolderRole::All)) => {
                 if clause.negated {
                     return Err(Error::Rejected(
-                        "Microsoft cannot search outside all mail.".into(),
+                        "Microsoft cannot search for mail outside every folder.".into(),
                     ));
                 }
                 continue;
@@ -125,9 +114,7 @@ pub(crate) fn plan(query: &Query) -> contract::Result<Plan> {
             Term::In(FolderRef::Role(FolderRole::Important)) => "importance:high".into(),
             Term::In(folder) => {
                 let scope = match folder {
-                    FolderRef::Role(role) => {
-                        Scope::WellKnown(well_known(*role).expect("roles of one folder"))
-                    }
+                    FolderRef::Role(role) => Scope::Role(*role),
                     FolderRef::Name(name) => Scope::Named(name.clone()),
                 };
                 if clause.negated {
@@ -155,21 +142,49 @@ pub(crate) fn plan(query: &Query) -> contract::Result<Plan> {
             term
         });
     }
+    if parts.is_empty() {
+        return Err(Error::Rejected(
+            "Add a word to search Microsoft mail.".into(),
+        ));
+    }
     plan.kql = parts.join(" AND ");
     Ok(plan)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Page {
-    #[serde(default)]
-    value: Vec<Value>,
+    value: Vec<Message>,
     #[serde(default, rename = "@odata.nextLink")]
     next: Option<String>,
 }
 
+/// The next link of a search page: on the same `messages` list (the folder's, or the account's)
+/// and not a page read before.
+fn next_link(folder: Option<&str>, link: &str, read: &HashSet<Url>) -> Result<Url> {
+    let url = match folder {
+        Some(id) => match api::mail_messages_link(link) {
+            Some((url, linked)) if linked == id => url,
+            _ => return Err(error::foreign_link()),
+        },
+        None => {
+            let url = api::graph_link(link).ok_or_else(error::foreign_link)?;
+            let path: Vec<_> = url.path_segments().into_iter().flatten().collect();
+            if !matches!(path[..], [v, me, messages] if v.eq_ignore_ascii_case("v1.0")
+                && me.eq_ignore_ascii_case("me") && messages.eq_ignore_ascii_case("messages"))
+            {
+                return Err(error::foreign_link());
+            }
+            url
+        }
+    };
+    if read.contains(&url) {
+        return Err(error::link_loop());
+    }
+    Ok(url)
+}
+
 impl GraphMail {
-    /// Up to `limit` matches, newest first. Headers come only for the matches the store does not
-    /// hold. Stops at the first error.
+    /// Up to `limit` matches, newest first. Stops at the first error.
     pub(crate) async fn search_messages(
         &self,
         query: &Query,
@@ -178,23 +193,10 @@ impl GraphMail {
     ) -> Result<SearchPage> {
         let plan = plan(query)?;
         let limit = limit.min(MAX_MATCHES);
-        if limit == 0 || (plan.kql.is_empty() && plan.folder.is_none()) {
+        if limit == 0 {
             return Ok(SearchPage::default());
         }
-        if plan.kql.is_empty() {
-            // `$search` needs an expression; a folder alone is a folder page.
-            return Err(Error::Rejected(
-                "Add a word to search Microsoft mail.".into(),
-            ));
-        }
-        let folder = match &plan.folder {
-            Some(scope) => Some(self.scope_id(scope).await?),
-            None => None,
-        };
-        let mut excluded = HashSet::new();
-        for scope in &plan.excluded {
-            excluded.insert(self.scope_id(scope).await?);
-        }
+        let (folder, excluded) = self.scope_ids(&plan).await?;
 
         let mut url = match &folder {
             Some(id) => self.api.url(&["me", "mailFolders", id, "messages"]),
@@ -211,16 +213,13 @@ impl GraphMail {
 
         let mut matches: Vec<Message> = Vec::new();
         let mut seen = HashSet::new();
-        let mut links = HashSet::new();
+        let mut read = HashSet::new();
         let mut next = Some(url);
         let mut more = false;
         while let Some(url) = next.take() {
-            if links.len() >= MAX_PAGES || !links.insert(url.to_string()) {
-                return Err(error::link_loop());
-            }
+            read.insert(url.clone());
             let page = self.search_page(url).await?;
-            for item in &page.value {
-                let mut message = Message::deserialize(item).map_err(|_| error::unreadable())?;
+            for mut message in page.value {
                 if message.parent_folder_id.is_none() {
                     message.parent_folder_id = folder.clone();
                 }
@@ -232,12 +231,12 @@ impl GraphMail {
                     matches.push(message);
                 }
             }
-            match page.next {
-                Some(link) if matches.len() < limit => {
-                    next = Some(api::graph_link(&link).ok_or_else(error::foreign_link)?);
+            if let Some(link) = page.next {
+                if matches.len() < limit && read.len() < MAX_PAGES {
+                    next = Some(next_link(folder.as_deref(), &link, &read)?);
+                } else {
+                    more = true;
                 }
-                Some(_) => more = true,
-                None => {}
             }
         }
         more |= matches.len() > limit;
@@ -258,7 +257,7 @@ impl GraphMail {
         })
     }
 
-    /// One page in the foreground lane: a person waits for it.
+    /// The foreground lane: a person waits for the answer.
     async fn search_page(&self, url: Url) -> Result<Page> {
         let request = Request {
             lane: Lane::Now,
@@ -271,27 +270,48 @@ impl GraphMail {
         serde_json::from_slice(&answer.body).map_err(|_| error::unreadable())
     }
 
-    /// The folder id of a scope. A well-known name works in a URL as is, but `parentFolderId`
-    /// is always an id, so it is read once.
-    async fn scope_id(&self, scope: &Scope) -> Result<String> {
-        match scope {
-            Scope::WellKnown(name) => self
-                .known_folder_id(name)
-                .await?
-                .ok_or_else(|| Error::Rejected("This mailbox has no such folder.".into())),
-            Scope::Named(name) => {
-                let folders = self.list_folders().await?;
-                let mut found = folders
-                    .into_iter()
-                    .filter(|f| f.name.eq_ignore_ascii_case(name));
-                match (found.next(), found.next()) {
-                    (Some(folder), None) => Ok(folder.remote_id),
-                    (None, _) => Err(Error::Rejected("This mailbox has no such folder.".into())),
-                    (Some(_), Some(_)) => Err(Error::Rejected(
-                        "More than one folder has this name.".into(),
-                    )),
-                }
-            }
+    /// The folder ids of the plan's scope and exclusions. `parentFolderId` is always an id, so a
+    /// role becomes its well-known folder's id, and a name the id of the one folder with that
+    /// name (the folder list is read once, and only for a name). An excluded folder that the
+    /// account does not have leaves nothing out.
+    async fn scope_ids(&self, plan: &Plan) -> Result<(Option<String>, HashSet<String>)> {
+        let mut listed = None;
+        let folder = match &plan.folder {
+            Some(scope) => Some(
+                self.scope_id(scope, &mut listed)
+                    .await?
+                    .ok_or_else(|| Error::Rejected("This account has no such folder.".into()))?,
+            ),
+            None => None,
+        };
+        let mut excluded = HashSet::new();
+        for scope in &plan.excluded {
+            excluded.extend(self.scope_id(scope, &mut listed).await?);
+        }
+        Ok((folder, excluded))
+    }
+
+    async fn scope_id(
+        &self,
+        scope: &Scope,
+        listed: &mut Option<Vec<RemoteFolder>>,
+    ) -> Result<Option<String>> {
+        let name = match scope {
+            Scope::Role(role) => return self.role_folder_id(*role).await,
+            Scope::Named(name) => name,
+        };
+        if listed.is_none() {
+            *listed = Some(self.list_folders().await?);
+        }
+        let mut found = listed
+            .iter()
+            .flatten()
+            .filter(|f| f.name.eq_ignore_ascii_case(name));
+        match (found.next(), found.next()) {
+            (Some(_), Some(_)) => Err(Error::Rejected(
+                "More than one folder has this name.".into(),
+            )),
+            (folder, _) => Ok(folder.map(|f| f.remote_id.clone())),
         }
     }
 }
@@ -340,12 +360,12 @@ mod tests {
     #[test]
     fn folders_scope_or_exclude() {
         let p = plan(&parse("in:sent invoice -in:trash -in:spam").unwrap()).unwrap();
-        assert_eq!(p.folder, Some(Scope::WellKnown("sentitems")));
+        assert_eq!(p.folder, Some(Scope::Role(FolderRole::Sent)));
         assert_eq!(
             p.excluded,
-            vec![
-                Scope::WellKnown("deleteditems"),
-                Scope::WellKnown("junkemail")
+            [
+                Scope::Role(FolderRole::Trash),
+                Scope::Role(FolderRole::Spam)
             ]
         );
         assert_eq!(p.kql, r#"\"invoice\""#);
@@ -357,6 +377,16 @@ mod tests {
         ));
         assert_eq!(kql("in:all x"), r#"\"x\""#);
         assert_eq!(kql("in:important x"), r#"importance:high AND \"x\""#);
+    }
+
+    #[test]
+    fn a_query_of_folders_only_is_refused_not_answered_empty() {
+        for query in ["in:sent", "in:all", "-in:trash", "-in:trash -in:spam"] {
+            assert!(
+                matches!(plan(&parse(query).unwrap()), Err(Error::Rejected(_))),
+                "{query}"
+            );
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@
 //! - `$search` on `GET /me/messages` and `/me/mailFolders/{id}/messages`: the KQL that
 //!   `GraphMail` writes, atoms joined by ` AND ` (each may start with `NOT `): a phrase
 //!   (`\"…\"`, in the subject or the preview), `from:`, `subject:`, `isread:false`,
-//!   `isflagged:true`, `hasattachments:true`; anything else is a 400. Newest first, in pages of
+//!   `isflagged:true`, `hasattachments:true`; anything else is a 400. Newest sent first, in pages of
 //!   `$top` with `$skip` in the next link. With `$orderby` or `$filter` it is a 400
 //!   `SearchWithOrderBy`, as Graph answers it.
 //! - A delta page gives `internetMessageHeaders` only when `$select` names it, as Graph does.
@@ -873,7 +873,8 @@ fn search(state: &MailState, folder: Option<&str>, query: &HashMap<String, Strin
             .unwrap_or(default)
     };
     let (top, skip) = (number("$top", 10).max(1), number("$skip", 0));
-    let received = |m: &FakeMessage| m.json["receivedDateTime"].as_str().unwrap_or("").to_owned();
+    // Microsoft orders search answers by sent time.
+    let sent = |m: &FakeMessage| m.json["sentDateTime"].as_str().unwrap_or("").to_owned();
     let mut all: Vec<&FakeMessage> = state
         .messages
         .values()
@@ -884,7 +885,7 @@ fn search(state: &MailState, folder: Option<&str>, query: &HashMap<String, Strin
                 .all(|(negated, test)| test(&m.json) != *negated)
         })
         .collect();
-    all.sort_by_key(|m| std::cmp::Reverse(received(m)));
+    all.sort_by_key(|m| std::cmp::Reverse(sent(m)));
     let value: Vec<Value> = all
         .iter()
         .skip(skip)

@@ -129,26 +129,22 @@ impl GraphMail {
         if !folder.eq_ignore_ascii_case("inbox") {
             return Ok(folder.to_owned());
         }
-        if let Some(id) = self.well_known.lock().unwrap().as_ref().and_then(|k| {
-            k.roles
-                .iter()
-                .find_map(|(id, role)| (*role == FolderRole::Inbox).then(|| id.clone()))
-        }) {
-            return Ok(id);
-        }
         Ok(self
-            .well_known_id("inbox", Lane::Now)
+            .role_folder_id(FolderRole::Inbox)
             .await?
             .unwrap_or_else(|| folder.to_owned()))
     }
 
-    /// The id of the well-known folder `name` (`ROLES`), from the cached list when it was read.
-    pub(super) async fn known_folder_id(&self, name: &str) -> Result<Option<String>> {
-        let role = ROLES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+    /// The id of the folder with `role`, from the well-known ids when they were read; `None`
+    /// when the mailbox has no such folder or the role has no well-known name.
+    pub(super) async fn role_folder_id(&self, role: FolderRole) -> Result<Option<String>> {
+        let Some((name, _)) = ROLES.iter().find(|(_, r)| *r == role) else {
+            return Ok(None);
+        };
         if let Some(id) = self.well_known.lock().unwrap().as_ref().and_then(|k| {
             k.roles
                 .iter()
-                .find_map(|(id, r)| (Some(*r) == role).then(|| id.clone()))
+                .find_map(|(id, r)| (*r == role).then(|| id.clone()))
         }) {
             return Ok(Some(id));
         }

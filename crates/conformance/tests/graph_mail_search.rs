@@ -1,14 +1,17 @@
 //! `GraphMail::search` on the fake Graph mail service: KQL across folders and in one folder,
-//! newest first, headers only for matches the store lacks, a negated folder left out, the
-//! limit and `more`, and a refused request.
+//! newest first, summaries only for matches the store lacks, negated folders left out, the
+//! limit and `more`, a refused request, and pages that Hyperbox must not trust.
 use std::collections::HashSet;
 
 use hyperbox_conformance::gmail::FakeToken;
-use hyperbox_conformance::graph_mail::{FakeGraphMail, INBOX, SENT, TOKEN, TRASH};
+use hyperbox_conformance::graph_mail::{FakeGraphMail, INBOX, JUNK, ROOT, SENT, TOKEN, TRASH};
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::query::parse;
 use hyperbox_core::contract::source::{MailSource, SearchPage};
 use hyperbox_graph::{GraphMail, MailboxLimit};
+use serde_json::json;
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn source(fake: &FakeGraphMail) -> GraphMail {
     GraphMail::routed(FakeToken::new(TOKEN), &fake.uri(), &MailboxLimit::new()).unwrap()
@@ -47,11 +50,58 @@ async fn a_search_finds_matches_in_every_folder_newest_first() {
 }
 
 #[tokio::test]
-async fn a_negated_folder_is_left_out() {
+async fn the_app_s_own_exclusions_leave_out_deleted_items_and_junk() {
     let fake = FakeGraphMail::start().await;
     mailbox(&fake);
-    let page = search(&source(&fake), "flight -in:trash", 50, &[]).await;
+    fake.deliver(JUNK, "m5", "Cheap flight", "2026-12-05T08:00:00Z");
+    let page = search(&source(&fake), "flight -in:trash -in:spam", 50, &[]).await;
     assert_eq!(page.remote_ids, ["m3", "m1"]);
+}
+
+#[tokio::test]
+async fn left_out_mail_on_the_first_page_does_not_hide_the_next_page() {
+    let fake = FakeGraphMail::start().await;
+    for i in 0..3 {
+        fake.deliver(
+            TRASH,
+            &format!("t{i}"),
+            "Invoice",
+            &format!("2026-12-1{i}T08:00:00Z"),
+        );
+    }
+    fake.deliver(INBOX, "i1", "Invoice", "2026-12-02T08:00:00Z");
+    fake.deliver(INBOX, "i0", "Invoice", "2026-12-01T08:00:00Z");
+    // Pages of 2: the first holds only Deleted Items.
+    let page = search(&source(&fake), "invoice -in:trash", 2, &[]).await;
+    assert_eq!(page.remote_ids, ["i1", "i0"]);
+}
+
+#[tokio::test]
+async fn no_match_is_an_empty_page() {
+    let fake = FakeGraphMail::start().await;
+    mailbox(&fake);
+    let page = search(&source(&fake), "zeppelin", 50, &[]).await;
+    assert!(page.remote_ids.is_empty() && page.messages.is_empty() && !page.more);
+}
+
+#[tokio::test]
+async fn matches_the_store_holds_give_no_summaries() {
+    let fake = FakeGraphMail::start().await;
+    mailbox(&fake);
+    let page = search(&source(&fake), "flight", 50, &["m1", "m3", "m4"]).await;
+    assert_eq!(page.remote_ids, ["m4", "m3", "m1"]);
+    assert!(page.messages.is_empty());
+}
+
+#[tokio::test]
+async fn a_word_only_in_the_body_finds_mail_the_store_lacks() {
+    let fake = FakeGraphMail::start().await;
+    fake.deliver(INBOX, "old", "Notes", "2021-03-04T08:00:00Z");
+    fake.state().messages.get_mut("old").unwrap().json["bodyPreview"] =
+        json!("The gate code is 4512");
+    let page = search(&source(&fake), "\"gate code\"", 50, &[]).await;
+    assert_eq!(page.remote_ids, ["old"]);
+    assert_eq!(page.messages[0].remote_id, "old");
 }
 
 #[tokio::test]
@@ -71,6 +121,9 @@ async fn states_and_fields_reach_graph() {
     fake.mark_read("m3");
     let page = search(&source(&fake), "is:unread subject:lisbon", 50, &[]).await;
     assert_eq!(page.remote_ids, ["m1"]);
+    fake.deliver(INBOX, "m6", "Lunch", "2026-12-06T08:00:00Z");
+    fake.state().messages.get_mut("m6").unwrap().json["from"] =
+        json!({ "emailAddress": { "name": "Ada", "address": "ada@example.com" } });
     let page = search(&source(&fake), "from:sam lunch", 50, &[]).await;
     assert_eq!(page.remote_ids, ["m2"]);
 }
@@ -137,4 +190,57 @@ async fn a_query_microsoft_cannot_ask_is_refused_before_any_request() {
         .unwrap_err();
     assert!(matches!(err, Error::Rejected(_)), "{err:?}");
     assert!(fake.take_seen().is_empty());
+}
+
+/// A server that answers an account search with `first`, and its page `$skiptoken=2` with
+/// `second`.
+async fn scripted(first: serde_json::Value, second: serde_json::Value) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages"))
+        .and(query_param("$skiptoken", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(second))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages"))
+        .and(query_param_is_missing("$skiptoken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn pages_hyperbox_cannot_trust_are_errors_not_empty_answers() {
+    let item = json!({ "id": "m1", "subject": "Flight" });
+    let second = format!("{ROOT}/me/messages?$search=x&$skiptoken=2");
+    let cases = [
+        ("no value", json!({}), json!({})),
+        (
+            "another list",
+            json!({ "value": [item], "@odata.nextLink": format!("{ROOT}/me/events?$skiptoken=2") }),
+            json!({}),
+        ),
+        (
+            "another folder",
+            json!({ "value": [item], "@odata.nextLink":
+                format!("{ROOT}/me/mailFolders('f-x')/messages?$skiptoken=2") }),
+            json!({}),
+        ),
+        (
+            "a page read before",
+            json!({ "value": [item], "@odata.nextLink": second }),
+            json!({ "value": [], "@odata.nextLink": second }),
+        ),
+    ];
+    for (what, first, next) in cases {
+        let server = scripted(first, next).await;
+        let mail =
+            GraphMail::routed(FakeToken::new(TOKEN), &server.uri(), &MailboxLimit::new()).unwrap();
+        let answer = mail
+            .search(&parse("flight").unwrap(), 25, None, &HashSet::new())
+            .await;
+        assert!(answer.is_err(), "{what}");
+    }
 }
