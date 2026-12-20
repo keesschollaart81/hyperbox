@@ -124,10 +124,11 @@ async fn a_refused_search_is_an_error_and_not_retried_here() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Rejected(_)), "{err:?}");
+    assert_eq!(fake.take_seen().len(), 1);
 }
 
 #[tokio::test]
-async fn a_query_outlook_cannot_ask_is_refused_before_any_request() {
+async fn a_query_microsoft_cannot_ask_is_refused_before_any_request() {
     let fake = FakeGraphMail::start().await;
     let stored = HashSet::new();
     let err = source(&fake)

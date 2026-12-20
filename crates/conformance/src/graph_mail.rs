@@ -889,11 +889,7 @@ fn search(state: &MailState, folder: Option<&str>, query: &HashMap<String, Strin
         .iter()
         .skip(skip)
         .take(top)
-        .map(|m| {
-            let mut item = m.json.clone();
-            item["parentFolderId"] = json!(m.folder);
-            item
-        })
+        .map(|m| m.json.clone())
         .collect();
     let mut body = json!({ "value": value });
     if skip + top < all.len() {

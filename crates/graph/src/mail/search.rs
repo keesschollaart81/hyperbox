@@ -40,7 +40,7 @@ const MAX_PAGES: usize = 20;
 pub(crate) struct Plan {
     /// The KQL expression, without the outer quotes.
     pub kql: String,
-    /// The one folder to search in: a well-known name or a folder id. `None`: every folder.
+    /// The one folder to search in. `None`: every folder.
     pub folder: Option<Scope>,
     /// Folders whose mail is not a match.
     pub excluded: Vec<Scope>,
@@ -76,13 +76,14 @@ fn phrase(text: &str) -> contract::Result<String> {
             .any(|c| c.is_control() || c == '"' || c == '\\')
     {
         return Err(Error::Invalid(
-            "Outlook cannot search for this text.".into(),
+            "Microsoft cannot search for this text.".into(),
         ));
     }
     Ok(format!(r#"\"{text}\""#))
 }
 
-/// A UTC day for `received>=` and `received<`.
+/// A UTC day for `received>=` and `received<`. ASSUMPTION: Microsoft documents no time zone
+/// for a KQL date; the query's `after:` and `before:` are UTC days too.
 fn day(seconds: i64) -> contract::Result<String> {
     let time = jiff::Timestamp::from_second(seconds)
         .map_err(|_| Error::Invalid("This date is out of range.".into()))?;
@@ -115,7 +116,7 @@ pub(crate) fn plan(query: &Query) -> contract::Result<Plan> {
             Term::In(FolderRef::Role(FolderRole::All)) => {
                 if clause.negated {
                     return Err(Error::Rejected(
-                        "Outlook cannot search outside all mail.".into(),
+                        "Microsoft cannot search outside all mail.".into(),
                     ));
                 }
                 continue;
@@ -137,14 +138,14 @@ pub(crate) fn plan(query: &Query) -> contract::Result<Plan> {
                     .is_some_and(|f| f != scope)
                 {
                     return Err(Error::Rejected(
-                        "Search in one folder at a time on Outlook.".into(),
+                        "Search in one folder at a time on Microsoft mail.".into(),
                     ));
                 }
                 continue;
             }
             Term::Account(_) => {
                 return Err(Error::Invalid(
-                    "Select the account before searching Outlook.".into(),
+                    "Select the account before searching Microsoft mail.".into(),
                 ));
             }
         };
@@ -182,7 +183,9 @@ impl GraphMail {
         }
         if plan.kql.is_empty() {
             // `$search` needs an expression; a folder alone is a folder page.
-            return Err(Error::Rejected("Add a word to search Outlook.".into()));
+            return Err(Error::Rejected(
+                "Add a word to search Microsoft mail.".into(),
+            ));
         }
         let folder = match &plan.folder {
             Some(scope) => Some(self.scope_id(scope).await?),
